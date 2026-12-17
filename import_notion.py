@@ -1,12 +1,14 @@
 """
 import_notion.py — 將 Notion CSV 匯入 RentMate SQLite 資料庫
-執行方式：py -3.11 import_notion.py
+執行方式：py -3.11 import_notion.py <CSV_PATH>
 """
 
+import argparse
 import csv
 import re
 import sys
 import os
+from pathlib import Path
 
 # Force UTF-8 output on Windows to handle emoji in Notion titles
 sys.stdout.reconfigure(encoding="utf-8")
@@ -16,7 +18,6 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from utils.db import init_db, insert_listing
 
-CSV_PATH = r"data\為什麼沒錢D 2a611108f273800086ffe988ba63119a_all.csv"
 
 
 def parse_rent(value: str) -> int | None:
@@ -42,15 +43,71 @@ def parse_size(value: str) -> float | None:
 
 
 def parse_equipment(多選: str) -> dict:
-    """從多選欄位（如 '獨立套房, 透天厝, 有冷氣'）解析設備布林值"""
-    text = 多選.lower()
+    """Parse only explicit equipment availability; ambiguous mentions stay unknown."""
+    text = str(多選 or "").lower()
+    uncertain_terms = (
+        "需自備", "需要自備", "要自備", "自備", "另計", "另付",
+        "額外付費", "另收費", "需租用", "需另購", "自行準備", "自行購買",
+    )
+
+    def near_equipment(term: str, equipment_terms: tuple[str, ...]) -> bool:
+        return any(
+            re.search(rf"{re.escape(equipment)}[^,，;；\n]{{0,8}}{re.escape(term)}", text)
+            or re.search(rf"{re.escape(term)}[^,，;；\n]{{0,8}}{re.escape(equipment)}", text)
+            for equipment in equipment_terms
+        )
+
+    def state(
+        equipment_terms: tuple[str, ...],
+        positive_terms: tuple[str, ...],
+        negative_terms: tuple[str, ...],
+    ):
+        # Caveats win over both positive and negative wording when the same
+        # equipment is marked as self-provided, extra-cost, rented, etc.
+        if any(near_equipment(term, equipment_terms) for term in uncertain_terms):
+            return None
+        for term in negative_terms:
+            start = 0
+            while (index := text.find(term, start)) >= 0:
+                prefix = text[max(0, index - 2):index]
+                if not prefix.endswith(("不", "沒", "未")):
+                    return False
+                start = index + len(term)
+        if any(term in text for term in positive_terms):
+            return True
+        return None
+
     return {
-        "has_ac":              "冷氣" in text,
-        "has_washing_machine": "洗衣機" in text or "洗衣" in text,
-        "has_fridge":          "冰箱" in text,
-        "has_internet":        "網路" in text or "wifi" in text,
-        "has_parking":         "停車" in text or "車位" in text,
-        "pet_friendly":        "寵物" in text,
+        "has_ac": state(
+            ("冷氣",),
+            ("有冷氣", "附冷氣", "附設冷氣", "房內附設冷氣", "室內附設冷氣", "提供冷氣", "包含冷氣", "含冷氣", "備有冷氣"),
+            ("無冷氣", "沒有冷氣", "不含冷氣", "不提供冷氣", "不附冷氣", "不附設冷氣", "不可用冷氣", "不得使用冷氣", "冷氣不提供"),
+        ),
+        "has_washing_machine": state(
+            ("洗衣機", "洗衣設備"),
+            ("有洗衣機", "附洗衣機", "提供洗衣機", "包含洗衣機", "含洗衣機", "備有洗衣機", "有洗衣設備"),
+            ("無洗衣機", "沒有洗衣機", "不含洗衣機", "不提供洗衣機", "不附洗衣機", "不得使用洗衣機", "不可使用洗衣機", "無洗衣設備"),
+        ),
+        "has_fridge": state(
+            ("冰箱",),
+            ("有冰箱", "附冰箱", "提供冰箱", "包含冰箱", "含冰箱", "備有冰箱"),
+            ("無冰箱", "沒有冰箱", "不含冰箱", "不提供冰箱", "不附冰箱", "不得使用冰箱"),
+        ),
+        "has_internet": state(
+            ("網路", "wifi", "wi-fi"),
+            ("有網路", "附網路", "提供網路", "包含網路", "含網路", "有wifi", "提供wifi", "有wi-fi", "提供wi-fi"),
+            ("無網路", "沒有網路", "不含網路", "不提供網路", "不附網路", "無wifi", "沒有wifi", "不提供wifi", "不得使用網路", "不能用網路", "no wifi", "no wi-fi"),
+        ),
+        "has_parking": state(
+            ("停車位", "車位", "停車"),
+            ("有停車位", "附停車位", "提供停車位", "含停車位", "有車位", "附車位", "提供車位"),
+            ("無停車", "沒有停車", "不含停車", "不提供停車", "無車位", "沒有車位", "無停車位", "沒有停車位", "不附車位", "不附停車位", "不得停車", "不可停車", "不提供車位"),
+        ),
+        "pet_friendly": state(
+            ("寵物", "養貓", "養狗"),
+            ("可養寵物", "可以養寵物", "允許養寵物", "可帶寵物", "寵物友善", "可養貓", "可養狗"),
+            ("不可養寵物", "不可以養寵物", "不能養寵物", "不允許養寵物", "不可帶寵物", "禁止寵物", "不接受寵物", "禁養寵物", "不可養貓", "不可養狗"),
+        ),
     }
 
 
@@ -76,7 +133,7 @@ def notion_row_to_listing(row: dict) -> dict:
         notes_parts.append(f"評分：{row['分數'].strip()}")
 
     return {
-        "title":               row.get("名稱", "").strip() or "未命名物件",
+        "title":               row.get("名稱", "").strip() or None,
         "rent":                parse_rent(row.get("租金", "")),
         "size_ping":           parse_size(row.get("坪數", "")),
         "location":            row.get("地點", "").strip() or None,
@@ -95,21 +152,23 @@ def notion_row_to_listing(row: dict) -> dict:
         "notes":               "\n".join(notes_parts) if notes_parts else None,
         "raw_text":            row.get("部分敘述", "").strip(),
         "source_url":          row.get("網址", "").strip() or "",
-        "confidence":          {"source": "notion_import"},
+        "confidence":          {},
     }
 
 
-def main():
-    init_db()
+def main(csv_path: str | Path) -> None:
+    csv_file = Path(csv_path).expanduser()
+    if not csv_file.is_file():
+        raise FileNotFoundError(f"CSV file not found: {csv_file}")
 
-    imported = 0
-    skipped = 0
-
-    with open(CSV_PATH, encoding="utf-8-sig") as f:
+    with csv_file.open(encoding="utf-8-sig", newline="") as f:
         reader = csv.DictReader(f)
         rows = list(reader)
 
-    print(f"讀取到 {len(rows)} 筆資料，開始匯入...")
+    init_db()
+    imported = 0
+    skipped = 0
+    print(f"Read {len(rows)} CSV rows; starting import...")
 
     for i, row in enumerate(rows):
         title = row.get("名稱", "").strip()
@@ -127,4 +186,6 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description="Import a local Notion CSV into RentMate SQLite.")
+    parser.add_argument("csv_path", type=Path, help="Path to the local Notion export CSV")
+    main(parser.parse_args().csv_path)

@@ -1,8 +1,11 @@
 import sqlite3
 import json
 from datetime import datetime
+from pathlib import Path
+from utils.listing_schema import BOOLEAN_FIELDS, validate_listing
 
-DB_PATH = "rentmate.db"
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+DB_PATH = PROJECT_ROOT / "rentmate.db"
 
 def init_db():
     """Initialize the SQLite database and create tables."""
@@ -42,8 +45,33 @@ def init_db():
     conn.commit()
     conn.close()
 
+def ensure_db_initialized() -> bool:
+    """Initialize only when the database file or listings table is missing.
+
+    Existing databases are checked in read-only mode so normal Streamlit
+    reruns do not execute DDL or commit to the database.
+    """
+    if not DB_PATH.is_file():
+        init_db()
+        return True
+
+    uri = DB_PATH.resolve().as_uri() + "?mode=ro"
+    conn = sqlite3.connect(uri, uri=True)
+    try:
+        exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'listings'"
+        ).fetchone()
+    finally:
+        conn.close()
+
+    if exists is None:
+        init_db()
+        return True
+    return False
+
 def insert_listing(data: dict) -> int:
     """Insert a new listing and return its ID."""
+    data = validate_listing(data)
     conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
     now = datetime.now().isoformat()
@@ -58,7 +86,7 @@ def insert_listing(data: dict) -> int:
             raw_text, source_url, confidence, created_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     """, (
-        data.get("title", "未命名物件"),
+        data["title"],
         data.get("rent"),
         data.get("size_ping"),
         data.get("location"),
@@ -67,12 +95,7 @@ def insert_listing(data: dict) -> int:
         data.get("building_type"),
         data.get("bedrooms"),
         data.get("bathrooms"),
-        int(data.get("has_ac", False)),
-        int(data.get("has_washing_machine", False)),
-        int(data.get("has_fridge", False)),
-        int(data.get("has_internet", False)),
-        int(data.get("has_parking", False)),
-        int(data.get("pet_friendly", False)),
+        *(data[field] for field in BOOLEAN_FIELDS),
         data.get("gender_restriction"),
         data.get("deposit"),
         data.get("utilities"),
@@ -82,7 +105,7 @@ def insert_listing(data: dict) -> int:
         data.get("notes"),
         data.get("raw_text", ""),
         data.get("source_url", ""),
-        json.dumps(data.get("confidence", {}), ensure_ascii=False),
+        json.dumps(data["confidence"], ensure_ascii=False) if data["confidence"] is not None else None,
         now,
     ))
     listing_id = cursor.lastrowid

@@ -3,10 +3,105 @@ RentMate — Main Streamlit Application
 AI-powered rental listing aggregator and comparison tool
 """
 
+import asyncio
+import logging
+import traceback
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
 import streamlit as st
 from dotenv import load_dotenv
 
-load_dotenv()
+PROJECT_ROOT = Path(__file__).resolve().parent
+_INTAKE_LOGGER = logging.getLogger("rentmate.listing_intake")
+load_dotenv(dotenv_path=PROJECT_ROOT / ".env", override=False)
+
+
+def _run_async_safely(coroutine):
+    """Run MCP async work in a short-lived loop, even if Streamlit has a loop."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coroutine)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        return executor.submit(asyncio.run, coroutine).result()
+
+
+def _log_listing_exception(exc: Exception, default_stage: str) -> None:
+    """Log exception type and traceback frames only; never log prompts or values."""
+    stage = getattr(exc, "stage", default_stage)
+    error_type = getattr(exc, "cause_type", type(exc).__name__)
+    frame_groups = []
+    current: BaseException | None = exc
+    visited: set[int] = set()
+    while current is not None and id(current) not in visited:
+        visited.add(id(current))
+        if current.__traceback__ is not None:
+            frame_groups.extend(traceback.format_tb(current.__traceback__))
+        current = current.__cause__ or current.__context__
+    _INTAKE_LOGGER.error(
+        "Listing intake failed stage=%s error_type=%s\nTraceback frames (exception messages omitted):\n%s",
+        stage,
+        error_type,
+        "".join(frame_groups),
+    )
+
+
+def _evidence_summaries(evidence):
+    summaries = []
+    for item in evidence:
+        result = item.get("result", {})
+        if isinstance(result.get("listings"), list):
+            summary = f"房源 {len(result['listings'])} 筆（總數 {result.get('total', '?')}）"
+        elif isinstance(result.get("results"), list):
+            docs = result["results"]
+            summary = "知識文件：" + ", ".join(doc.get("title", doc.get("document_id", "")) for doc in docs)
+        elif result.get("listing"):
+            listing = result["listing"]
+            summary = f"房源 ID {listing.get('id', result.get('requested_id', ''))}"
+        elif result.get("document"):
+            doc = result["document"]
+            summary = f"知識文件：{doc.get('title', doc.get('document_id', ''))}"
+        else:
+            summary = item.get("tool", "MCP 結果")
+        summaries.append({"server": item.get("server"), "tool": item.get("tool"), "summary": summary})
+    return summaries
+
+
+def _render_verified_result(result):
+    status = result.get("status", "needs_review")
+    provider = result.get("provider")
+    if provider:
+        route = "fallback" if result.get("fallback_used") else "primary"
+        st.caption(f"Provider: {provider} ({route})")
+    usage = result.get("usage")
+    if isinstance(usage, dict):
+        st.caption(
+            f"Tokens: input {usage.get('input_tokens', 0)} / "
+            f"output {usage.get('output_tokens', 0)} / total {usage.get('total_tokens', 0)}"
+        )
+    if result.get("duration_seconds") is not None:
+        st.caption(f"Duration: {result['duration_seconds']} sec")
+    if result.get("estimated_cost_usd") is not None:
+        st.caption(f"Estimated API cost: US${result['estimated_cost_usd']:.8f}")
+    st.caption(f"Verified Result：{status}")
+    for warning in result.get("warnings", []):
+        st.warning(warning)
+    evidence = result.get("evidence", [])
+    if evidence:
+        with st.expander("查詢依據"):
+            for item in evidence:
+                st.write(f"{item.get('server')} · {item.get('tool')}：{item.get('summary')}")
+    calls = result.get("tool_calls", [])
+    if calls:
+        with st.expander("MCP Tool 呼叫紀錄"):
+            for call in calls:
+                st.markdown(
+                    f"**{call.get('server')} · {call.get('tool')}** — {call.get('status')}"
+                )
+                st.json(call.get("arguments", {}))
+                if call.get("result_summary"):
+                    st.caption(call["result_summary"])
 
 # Must be first Streamlit call
 st.set_page_config(
@@ -16,10 +111,10 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
-from utils.db import init_db
+from utils.db import ensure_db_initialized
 
-# Initialize DB on every cold start
-init_db()
+# Read-only schema check on reruns; initialize only when DB/table is absent.
+ensure_db_initialized()
 
 # ── Sidebar Navigation ──────────────────────────────────────────────────────
 st.sidebar.title("🏠 RentMate")
@@ -85,7 +180,10 @@ if page == "home":
 
 elif page == "add":
     st.title("➕ 新增房源")
-    st.markdown("貼上租屋文字或網址，AI 自動擷取資訊。")
+    st.markdown("貼上租屋文字或網址，AI 擷取後先由你檢查，確認後才會新增。")
+
+    if "pending_listing_preview" not in st.session_state:
+        st.session_state.pending_listing_preview = None
 
     tab_url, tab_text = st.tabs(["🔗 貼網址", "📝 貼文字"])
 
@@ -96,27 +194,29 @@ elif page == "add":
         """)
         url_input = st.text_input("租屋網址", placeholder="https://...")
         if st.button("🔍 讀取並分析", key="btn_url") and url_input:
+            st.session_state.pending_listing_preview = None
             from utils.scraper import scrape_url
-            from utils.llm import extract_listing
-            from utils.db import insert_listing
+            from services.listing_intake import prepare_listing_preview
 
             with st.spinner("正在讀取網頁..."):
-                result = scrape_url(url_input)
+                try:
+                    result = scrape_url(url_input)
+                except Exception as exc:
+                    _log_listing_exception(exc, "scraping")
+                    result = {"success": False, "error": "網頁讀取失敗，請檢查網址或改貼文字。"}
 
-            if not result["success"]:
-                st.error(f"❌ {result['error']}")
+            if not result.get("success"):
+                st.error(f"❌ {result.get('error', '網頁讀取失敗。')}")
             else:
                 st.success("✅ 網頁讀取成功，正在 AI 分析...")
-                with st.spinner("AI 擷取中..."):
+                with st.spinner("AI 擷取及欄位驗證中..."):
                     try:
-                        data = extract_listing(result["text"])
-                        data["raw_text"] = result["text"]
-                        data["source_url"] = url_input
-                        listing_id = insert_listing(data)
-                        st.success(f"✅ 已新增物件（ID: {listing_id}）！")
-                        st.json(data)
-                    except Exception as e:
-                        st.error(f"AI 分析失敗：{e}")
+                        st.session_state.pending_listing_preview = prepare_listing_preview(
+                            result["text"], source_url=url_input
+                        )
+                    except Exception as exc:
+                        _log_listing_exception(exc, "extraction_or_verification")
+                        st.error("AI 擷取或驗證失敗，資料尚未寫入。請稍後重試。")
 
     with tab_text:
         text_input = st.text_area(
@@ -125,64 +225,57 @@ elif page == "add":
             placeholder="例如：\n台大附近 雙人套房 月租12000\n三樓/五樓 含水電 有冷氣冰箱洗衣機\n近公館捷運站步行8分 不得養寵物..."
         )
         if st.button("🤖 AI 分析", key="btn_text") and text_input:
-            from utils.llm import extract_listing
-            from utils.db import insert_listing
+            st.session_state.pending_listing_preview = None
+            from services.listing_intake import prepare_listing_preview
 
-            with st.spinner("AI 正在擷取資訊..."):
+            with st.spinner("AI 擷取及欄位驗證中..."):
                 try:
-                    data = extract_listing(text_input)
-                    data["raw_text"] = text_input
-                    data["source_url"] = ""
-                    listing_id = insert_listing(data)
-                    st.success(f"✅ 已新增物件（ID: {listing_id}）！")
+                    st.session_state.pending_listing_preview = prepare_listing_preview(text_input)
+                except Exception as exc:
+                    _log_listing_exception(exc, "extraction_or_verification")
+                    st.error("AI 擷取或驗證失敗，資料尚未寫入。請檢查原文後重試。")
 
-                    # Show extracted result with confidence indicators
-                    st.markdown("### 擷取結果")
-                    confidence = data.get("confidence", {})
+    preview = st.session_state.pending_listing_preview
+    if preview:
+        st.markdown("---")
+        st.subheader("房源擷取預覽")
+        st.caption(f"Extraction Verification：{preview.get('status', 'needs_review')}")
+        st.json(preview.get("listing", {}))
+        for warning in preview.get("warnings", []):
+            st.warning(warning)
+        if preview.get("evidence"):
+            with st.expander("欄位原文依據"):
+                for item in preview["evidence"]:
+                    st.write(f"{item.get('field')}：{item.get('source_quote')}")
 
-                    def conf_badge(field):
-                        level = confidence.get(field, "not_mentioned")
-                        icons = {"high": "🟢", "medium": "🟡", "low": "🔴", "not_mentioned": "⚪"}
-                        return icons.get(level, "⚪")
+        save_col, cancel_col = st.columns(2)
+        with save_col:
+            confirm_save = st.button(
+                "✅ 確認並新增房源",
+                key="btn_confirm_listing",
+                disabled=preview.get("status") == "rejected",
+            )
+        with cancel_col:
+            cancel_preview = st.button("取消此次預覽", key="btn_cancel_listing")
 
-                    col1, col2, col3 = st.columns(3)
-                    with col1:
-                        st.markdown(f"**月租金** {conf_badge('rent')}")
-                        st.write(f"${data.get('rent'):,}" if data.get('rent') else "未提及")
-                        st.markdown(f"**坪數** {conf_badge('size_ping')}")
-                        st.write(f"{data.get('size_ping')} 坪" if data.get('size_ping') else "未提及")
-                        st.markdown(f"**押金** {conf_badge('deposit')}")
-                        st.write(data.get('deposit') or "未提及")
-                    with col2:
-                        st.markdown(f"**地點** {conf_badge('location')}")
-                        st.write(data.get('location') or "未提及")
-                        st.markdown(f"**行政區**")
-                        st.write(data.get('district') or "未提及")
-                        st.markdown(f"**樓層**")
-                        st.write(data.get('floor') or "未提及")
-                    with col3:
-                        st.markdown("**設備**")
-                        equip = []
-                        if data.get('has_ac'): equip.append("❄️ 冷氣")
-                        if data.get('has_washing_machine'): equip.append("🫧 洗衣機")
-                        if data.get('has_fridge'): equip.append("🧊 冰箱")
-                        if data.get('has_internet'): equip.append("📶 網路")
-                        if data.get('has_parking'): equip.append("🚗 停車")
-                        if data.get('pet_friendly'): equip.append("🐾 寵物")
-                        st.write("、".join(equip) if equip else "未提及")
-                        st.markdown("**捷運**")
-                        st.write(data.get('near_mrt') or "未提及")
+        if confirm_save:
+            from services.listing_intake import insert_confirmed_listing
 
-                    st.markdown("---")
-                    st.caption("🟢 高信心  🟡 中信心  🔴 低信心  ⚪ 原文未提及（AI 未填入）")
-
-                except Exception as e:
-                    st.error(f"AI 分析失敗：{e}")
+            try:
+                listing_id = insert_confirmed_listing(preview, confirmed=True)
+                st.session_state.pending_listing_preview = None
+                st.success(f"✅ 已依你的確認新增房源（ID: {listing_id}）。")
+            except Exception:
+                st.error("新增失敗；請檢查預覽欄位及 Schema 驗證訊息。")
+        elif cancel_preview:
+            st.session_state.pending_listing_preview = None
+            st.info("已取消預覽，沒有新增房源。")
 
 elif page == "compare":
     st.title("📊 房源比較表格")
 
     from utils.db import get_all_listings, delete_listing
+    from utils.listing_schema import EQUIPMENT_LABELS, equipment_display
     import pandas as pd
 
     listings = get_all_listings()
@@ -202,11 +295,7 @@ elif page == "compare":
                 "行政區": l.get("district") or "—",
                 "樓層": l.get("floor") or "—",
                 "建物型態": l.get("building_type") or "—",
-                "冷氣": "✅" if l.get("has_ac") else "❌",
-                "洗衣機": "✅" if l.get("has_washing_machine") else "❌",
-                "冰箱": "✅" if l.get("has_fridge") else "❌",
-                "網路": "✅" if l.get("has_internet") else "❌",
-                "寵物": "✅" if l.get("pet_friendly") else "❌",
+                **{label: equipment_display(l.get(field)) for field, label in EQUIPMENT_LABELS.items()},
                 "押金": l.get("deposit") or "—",
                 "捷運": l.get("near_mrt") or "—",
             })
@@ -243,56 +332,118 @@ elif page == "compare":
 
         st.dataframe(df, use_container_width=True, hide_index=True)
 
-        # Delete listing
+        # Delete listing with a persistent two-step confirmation.
         st.markdown("---")
-        st.markdown("### 刪除物件")
-        del_id = st.number_input("輸入要刪除的物件 ID", min_value=1, step=1)
-        if st.button("🗑️ 刪除", key="btn_delete"):
-            delete_listing(int(del_id))
-            st.success(f"已刪除 ID {del_id}")
-            st.rerun()
+        st.markdown("### Delete listing")
+        if "pending_delete_id" not in st.session_state:
+            st.session_state.pending_delete_id = None
+
+        del_id = st.number_input(
+            "Enter listing ID",
+            min_value=1,
+            step=1,
+            disabled=st.session_state.pending_delete_id is not None,
+        )
+        if st.button("Delete", key="btn_delete"):
+            selected_id = int(del_id)
+            if any(int(listing["id"]) == selected_id for listing in listings):
+                st.session_state.pending_delete_id = selected_id
+            else:
+                st.warning(f"Listing ID {selected_id} was not found.")
+
+        pending_delete_id = st.session_state.pending_delete_id
+        if pending_delete_id is not None:
+            st.warning(f"Delete listing ID {pending_delete_id}? Confirm below.")
+            confirm_col, cancel_col = st.columns(2)
+            with confirm_col:
+                confirm_delete = st.button("Confirm delete", key="btn_confirm_delete")
+            with cancel_col:
+                cancel_delete = st.button("Cancel delete", key="btn_cancel_delete")
+
+            if confirm_delete:
+                delete_listing(pending_delete_id)
+                st.session_state.pending_delete_id = None
+                st.success(f"Deleted listing ID {pending_delete_id}.")
+                st.rerun()
+            elif cancel_delete:
+                st.session_state.pending_delete_id = None
+                st.info("Deletion cancelled; the listing is unchanged.")
+                st.rerun()
 
 elif page == "chat":
     st.title("💬 AI 問答分析")
-    st.markdown("直接用自然語言詢問你的房源，AI 幫你分析比較。")
+    st.markdown("直接詢問房源或租屋知識；回答會標示驗證狀態及 MCP 查詢依據。")
 
-    from utils.db import get_all_listings
-    from utils.llm import answer_question
+    from google import genai
+    from openai import OpenAI
+    from services.mcp_client import RentMateMCPClient
+    from services.provider_router import run_with_provider_fallback
 
-    listings = get_all_listings()
+    if "chat_history" not in st.session_state:
+        st.session_state.chat_history = []
 
-    if not listings:
-        st.info("還沒有任何房源。請先到「新增房源」頁面新增物件。")
-    else:
-        st.caption(f"目前共有 {len(listings)} 筆房源供 AI 分析。")
+    for msg in st.session_state.chat_history:
+        with st.chat_message(msg["role"]):
+            st.markdown(msg["content"])
+            if msg["role"] == "assistant" and msg.get("verified_result"):
+                _render_verified_result(msg["verified_result"])
 
-        # Chat history
-        if "chat_history" not in st.session_state:
-            st.session_state.chat_history = []
+    question = st.chat_input("例如：哪間最便宜？簽約要注意什麼？有哪些房源有冷氣？")
+    if question:
+        st.session_state.chat_history.append({"role": "user", "content": question})
+        with st.chat_message("user"):
+            st.markdown(question)
 
-        # Display history
-        for msg in st.session_state.chat_history:
-            with st.chat_message(msg["role"]):
-                st.markdown(msg["content"])
-
-        # Input
-        question = st.chat_input("例如：哪間最便宜？有哪些可以養寵物？推薦租哪一間？")
-        if question:
-            st.session_state.chat_history.append({"role": "user", "content": question})
-            with st.chat_message("user"):
-                st.markdown(question)
-
-            with st.chat_message("assistant"):
-                with st.spinner("AI 分析中..."):
+        with st.chat_message("assistant"):
+            with st.spinner("OpenAI 正在選擇 MCP 工具並整理結果..."):
+                try:
+                    openai_client = OpenAI(max_retries=0, timeout=30.0)
                     try:
-                        answer = answer_question(listings, question)
-                        st.markdown(answer)
-                        st.session_state.chat_history.append({"role": "assistant", "content": answer})
-                    except Exception as e:
-                        err_msg = f"❌ 分析失敗：{e}"
-                        st.error(err_msg)
-                        st.session_state.chat_history.append({"role": "assistant", "content": err_msg})
+                        async def _ask_with_mcp():
+                            async with RentMateMCPClient() as mcp_clients:
+                                return await run_with_provider_fallback(
+                                    question, mcp_clients, openai_client,
+                                    gemini_client_factory=genai.Client
+                                )
 
-        if st.button("🗑️ 清除對話紀錄"):
-            st.session_state.chat_history = []
-            st.rerun()
+                        verified = _run_async_safely(_ask_with_mcp())
+                    finally:
+                        openai_client.close()
+                    answer = verified.get("answer") or "目前沒有可顯示的回答。"
+                    st.markdown(answer)
+                    display_result = {
+                        "status": verified.get("status", "needs_review"),
+                        "warnings": verified.get("warnings", []),
+                        "tool_calls": verified.get("tool_calls", []),
+                        "evidence": _evidence_summaries(verified.get("evidence", [])),
+                        "provider": verified.get("provider", "Gemini"),
+                        "fallback_used": verified.get("fallback_used", False),
+                        "usage": verified.get("usage"),
+                        "estimated_cost_usd": verified.get("estimated_cost_usd"),
+                        "duration_seconds": verified.get("duration_seconds"),
+                    }
+                    _render_verified_result(display_result)
+                    st.session_state.chat_history.append({
+                        "role": "assistant",
+                        "content": answer,
+                        "verified_result": display_result,
+                    })
+                except Exception:
+                    err_msg = "❌ 問答服務目前無法完成，請稍後再試。"
+                    st.error(err_msg)
+                    failure_result = {
+                        "status": "needs_review",
+                        "warnings": ["Gemini 或 MCP 問答流程未能完成；未取得可驗證的回答。"],
+                        "tool_calls": [],
+                        "evidence": [],
+                    }
+                    _render_verified_result(failure_result)
+                    st.session_state.chat_history.append({
+                        "role": "assistant",
+                        "content": err_msg,
+                        "verified_result": failure_result,
+                    })
+
+    if st.button("🗑️ 清除對話紀錄"):
+        st.session_state.chat_history = []
+        st.rerun()

@@ -1,0 +1,11 @@
+version: 1
+documents:
+  - document_id: viewing-checklist-zh-tw
+    file: documents/viewing-checklist.md
+    topic: 看房
+  - document_id: lease-signing-checklist-zh-tw
+    file: documents/lease-signing-checklist.md
+    topic: 簽約
+  - document_id: rental-faq-zh-tw
+    file: documents/rental-faq.md
+    topic: 租屋常見問題

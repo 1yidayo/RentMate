@@ -1,8 +1,10 @@
 import os
 import re
 import json
+import warnings
 from google import genai
 from dotenv import load_dotenv
+from utils.listing_schema import validate_listing, comparison_context
 
 load_dotenv()
 
@@ -37,41 +39,45 @@ EXTRACT_PROMPT = """你是一個租屋資訊擷取助理。請從以下租屋貼
 【重要規則】
 1. 只能擷取原文中**明確提到**的資訊，不可自行推測或補充。
 2. 原文未提到的欄位，一律填入 null，不可填入猜測值。
-3. 布林值欄位（設備類）：原文明確提到有才填 true，未提到填 false。
-4. confidence 欄位記錄你對每個欄位的信心程度（high/medium/low/not_mentioned）。
+3. 設備及寵物欄位：原文明確表示有才填 true，明確表示沒有才填 false，未提及或無法確認填 null。
+4. 不得根據常識、地名、房型或其他欄位推測任何房屋資訊；原文沒有標題時 title 填 null。
+5. confidence 只記錄原文支持的判斷；無法評估的欄位可省略，不可捏造信心值。
 
 【回傳 JSON 格式】
 {
-  "title": "物件標題或簡短描述（如無則從內容推斷）",
-  "rent": 月租金數字（純數字，單位：元，無則 null）,
-  "size_ping": 坪數（純數字，無則 null）,
-  "location": "完整地址或地區描述",
-  "district": "行政區（如：大安區、新店區）",
-  "floor": "樓層描述（如：3樓/5樓、頂樓加蓋）",
-  "building_type": "建物類型（如：公寓、大樓、電梯大樓、透天）",
-  "bedrooms": 房間數（純數字，無則 null）,
-  "bathrooms": 衛浴數（純數字，無則 null）,
-  "has_ac": true/false（有冷氣）,
-  "has_washing_machine": true/false（有洗衣機）,
-  "has_fridge": true/false（有冰箱）,
-  "has_internet": true/false（有網路）,
-  "has_parking": true/false（有停車位）,
-  "pet_friendly": true/false（可養寵物）,
-  "gender_restriction": "性別限制（男/女/不限，無明確說明填 null）",
-  "deposit": "押金描述（如：兩個月）",
-  "utilities": "水電費說明",
-  "near_mrt": "附近捷運站（原文有提到才填）",
-  "near_school": "附近學校（原文有提到才填）",
-  "contact": "聯絡方式",
-  "notes": "其他重要備註",
-  "confidence": {
-    "rent": "high/medium/low/not_mentioned",
-    "size_ping": "high/medium/low/not_mentioned",
-    "location": "high/medium/low/not_mentioned",
-    "bedrooms": "high/medium/low/not_mentioned",
-    "deposit": "high/medium/low/not_mentioned"
-  }
+  "title": null,
+  "rent": null,
+  "size_ping": null,
+  "location": null,
+  "district": null,
+  "floor": null,
+  "building_type": null,
+  "bedrooms": null,
+  "bathrooms": null,
+  "has_ac": null,
+  "has_washing_machine": null,
+  "has_fridge": null,
+  "has_internet": null,
+  "has_parking": null,
+  "pet_friendly": null,
+  "gender_restriction": null,
+  "deposit": null,
+  "utilities": null,
+  "near_mrt": null,
+  "near_school": null,
+  "contact": null,
+  "notes": null,
+  "confidence": null
 }
+
+上例所有 null 都是資料的實際 JSON null；有明確依據時才填入正確型別的值。
+confidence 可使用例如 {"rent": "high"} 的部分欄位物件，或在沒有依據時使用 null。
+confidence 只可使用這些欄位名稱：
+title, rent, size_ping, location, district, floor, building_type, bedrooms,
+bathrooms, has_ac, has_washing_machine, has_fridge, has_internet,
+has_parking, pet_friendly, gender_restriction, deposit, utilities, near_mrt,
+near_school, contact, notes。
+confidence 的值只能是 high、medium、low、not_mentioned。
 
 【待分析的租屋文字】
 {text}
@@ -79,7 +85,17 @@ EXTRACT_PROMPT = """你是一個租屋資訊擷取助理。請從以下租屋貼
 請直接回傳 JSON，不要有任何說明文字或 markdown 格式。"""
 
 
+SCHEMA_GUARDRAIL = (
+    "\u50c5\u8f38\u51fa\u65e2\u6709 Schema \u6b04\u4f4d\u3002"
+    "\u96fb\u8996\u7b49\u5c1a\u672a\u7d0d\u5165 Schema \u7684\u8cc7\u8a0a\u8acb\u653e\u5165 notes\uff1b"
+    "\u82e5\u539f\u6587\u63d0\u5230\u96fb\u8996\uff0cnotes \u5fc5\u9808\u4fdd\u7559\u9023\u7e8c\u539f\u6587\u8a5e\u300c\u96fb\u8996\u300d\uff0c\u4e0d\u53ef\u7559\u70ba null\u3002"
+    "\u4e0d\u5f97\u81ea\u884c\u65b0\u589e has_tv \u7b49\u6b04\u4f4d\u3002"
+)
+
 COMPARE_PROMPT = """你是一個租屋比較分析助理。請根據以下房源資料，回答使用者的問題。
+
+資料中的 null 表示原文未提及或無法確認，不代表沒有。不得把 null 解讀為 false，
+也不得根據常識補出房屋資訊；比較時請明確指出資料不足之處。
 
 【房源資料】
 {listings_json}
@@ -96,7 +112,7 @@ def extract_listing(text: str) -> dict:
     Call Gemini to extract structured listing info from raw text.
     Returns parsed dict or raises exception.
     """
-    prompt = EXTRACT_PROMPT.replace("{text}", text[:5000])
+    prompt = EXTRACT_PROMPT.replace("{text}", text[:5000]) + "\n\n" + SCHEMA_GUARDRAIL
 
     response = client.models.generate_content(
         model=MODEL,
@@ -104,24 +120,28 @@ def extract_listing(text: str) -> dict:
     )
 
     raw = response.text
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("Gemini 沒有回傳可解析的房源 JSON。")
     try:
-        return _parse_json_response(raw)
+        return validate_listing(_parse_json_response(raw))
     except Exception as e:
-        # Re-raise with the actual raw response so we can debug
-        raise ValueError(
-            f"JSON 解析失敗。\n\n"
-            f"【Gemini 原始回傳（前500字）】\n{raw[:500]}\n\n"
-            f"【錯誤訊息】{e}"
-        ) from e
+        raise ValueError(f"Gemini 房源資料驗證失敗：{e}") from e
 
 
 
 def answer_question(listings: list[dict], question: str) -> str:
     """
-    Answer rental questions.
-    Simple rent comparisons are handled locally.
-    Other questions continue to use Gemini.
+    Deprecated legacy Q&A helper that directly uses Gemini for some questions.
+
+    The production UI now uses MCP + Orchestrator + Provider Router. New
+    features must not call this function; use the routed production flow.
     """
+    warnings.warn(
+        "utils.llm.answer_question() is deprecated; use the MCP Orchestrator "
+        "and Provider Router for new features.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
 
     q = question.strip().replace(" ", "")
 
@@ -272,21 +292,7 @@ def answer_question(listings: list[dict], question: str) -> str:
     simplified = []
 
     for l in listings:
-        simplified.append({
-            "id": l.get("id"),
-            "title": l.get("title"),
-            "rent": l.get("rent"),
-            "size_ping": l.get("size_ping"),
-            "location": l.get("location"),
-            "district": l.get("district"),
-            "bedrooms": l.get("bedrooms"),
-            "has_ac": bool(l.get("has_ac")),
-            "has_washing_machine": bool(l.get("has_washing_machine")),
-            "pet_friendly": bool(l.get("pet_friendly")),
-            "near_mrt": l.get("near_mrt"),
-            "deposit": l.get("deposit"),
-            "notes": l.get("notes"),
-        })
+        simplified.append(comparison_context(l))
 
     prompt = COMPARE_PROMPT.format(
         listings_json=json.dumps(

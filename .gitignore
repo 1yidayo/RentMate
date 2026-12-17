@@ -1,6 +1,10 @@
 # Environment variables (contains API keys - NEVER commit this)
 .env
 
+# Local Notion exports; may contain personal contact information.
+/data/為什麼沒錢D 2a611108f273800086ffe988ba63119a.csv
+/data/為什麼沒錢D 2a611108f273800086ffe988ba63119a_all.csv
+
 # Local databases (each teammate has their own)
 *.db
 *.sqlite
