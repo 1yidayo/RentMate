@@ -76,9 +76,17 @@ def _openai_extract_listing(raw_text: str, client_factory: Callable[[], Any] | N
             model=OPENAI_EXTRACTION_MODEL,
             input=(
                 "Extract only explicit facts from this rental listing. Return null for unknown values. "
-                "Keep equipment and pet fields tri-state (true, false, null); never infer missing facts. "
-                "Put TV or other unsupported schema details in notes. If the source mentions 電視, "
-                "notes must preserve the exact source phrase 電視 and must not be null. Do not add fields.\n\n"
+                "Keep equipment and pet fields (has_ac, has_washing_machine, has_fridge, has_internet, has_parking, pet_friendly) "
+                "strictly tri-state (true, false, null); never infer missing equipment or infer pet_friendly from tenant rules such as 可接受學生入住. "
+                "For district, extract an explicitly stated administrative district (e.g., 中山區). "
+                "For location, extract any explicitly stated road, section, alley, or landmark phrase (e.g., 民權東路二段附近) "
+                "even without a house number, without adding unmentioned city or district names. "
+                "For notes, preserve all explicit rental facts lacking dedicated schema fields (such as 電視, furniture, "
+                "lighting, nearby amenities/transit, tenant eligibility, and shared bathroom details) as exact verbatim "
+                "source clauses joined by ；; do not add labels (e.g., 家具：), paraphrase, or omit words, and keep null if none exist. "
+                "Example valid notes: 附床、衣櫃及書桌；採光不錯；附近有超商及公車站；可接受學生入住；公共衛浴與其他房客共用. "
+                "Example invalid notes (do not do this): 床、衣櫃、書桌；採光良好；附近生活機能方便；共用公共衛浴. "
+                "If the source mentions 電視, notes must preserve the exact source phrase 電視 and must not be null. Do not add fields.\n\n"
                 + raw_text[:5000]
             ),
             text={

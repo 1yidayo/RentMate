@@ -159,6 +159,25 @@ def _precise_equipment_quote(clause: str, term: str) -> str:
     return clause.strip()
 
 
+def _notes_quote(source: str, source_normal: str, value: str) -> str | None:
+    """Verify multi-clause notes strictly: every clause must appear in the source."""
+    segments = [part.strip() for part in re.split(r"[;；\n，,。]+", value) if part.strip()]
+    if not segments:
+        return None
+    matched_quotes: list[str] = []
+    source_folded = source.casefold()
+    for segment in segments:
+        segment_normal = _normal_text(segment)
+        if not segment_normal or segment_normal not in source_normal:
+            return None
+        raw_index = source_folded.find(segment.casefold())
+        if raw_index >= 0:
+            matched_quotes.append(source[raw_index:raw_index + len(segment)])
+        else:
+            matched_quotes.append(segment)
+    return "；".join(matched_quotes)
+
+
 def _field_quote(source: str, value: str, field: str) -> str | None:
     if field in BOOLEAN_FIELDS:
         matches = [
@@ -195,6 +214,8 @@ def _field_quote(source: str, value: str, field: str) -> str | None:
                     return source[raw_index:raw_index + len(value)]
                 return _short_clause(source, raw_index, len(value))
             return value
+        if field == "notes":
+            return _notes_quote(source, source_normal, value)
         return None
 
     if isinstance(value, (int, float)) and not isinstance(value, bool):

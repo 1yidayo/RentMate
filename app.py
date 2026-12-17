@@ -112,6 +112,111 @@ st.set_page_config(
 )
 
 from utils.db import ensure_db_initialized
+from utils.listing_schema import EQUIPMENT_LABELS, equipment_display
+
+LISTING_FIELD_LABELS = {
+    "title": "標題",
+    "rent": "月租",
+    "size_ping": "坪數",
+    "location": "地點",
+    "district": "行政區",
+    "floor": "樓層",
+    "building_type": "建物型態",
+    "bedrooms": "房數",
+    "bathrooms": "衛浴數",
+    "has_ac": "冷氣",
+    "has_washing_machine": "洗衣機",
+    "has_fridge": "冰箱",
+    "has_internet": "網路",
+    "has_parking": "停車位",
+    "pet_friendly": "可養寵物",
+    "gender_restriction": "性別限制",
+    "deposit": "押金",
+    "utilities": "水電費",
+    "near_mrt": "近捷運",
+    "near_school": "近學校",
+    "contact": "聯絡方式",
+    "notes": "備註",
+    "raw_text": "原始貼文",
+    "source_url": "來源網址",
+    "confidence": "信心值",
+}
+
+
+def _display_value(value, suffix: str = "") -> str:
+    if value is None or value == "":
+        return "未提及"
+    return f"{value}{suffix}"
+
+
+def _render_listing_preview_card(preview: dict) -> None:
+    """Render a human-readable Chinese preview card with technical JSON collapsed."""
+    status = preview.get("status", "needs_review")
+    listing = preview.get("listing", {}) or {}
+
+    if status == "verified":
+        st.success("✅ 原文驗證通過：以下欄位皆有原文依據，請確認後新增。")
+    elif status == "rejected":
+        st.error("❌ 驗證未通過：資料格式不符合規範，無法儲存。")
+    else:
+        st.warning("⚠️ 需人工複查：部分欄位無法從原文確認，請核對後再新增。")
+
+    if listing:
+        rent_val = listing.get("rent")
+        size_val = listing.get("size_ping")
+        rent_str = f"${int(rent_val):,} / 月" if rent_val is not None else "未提及"
+        size_str = f"{size_val:g} 坪" if size_val is not None else "未提及"
+
+        with st.container(border=True):
+            st.markdown(f"#### {listing.get('title') or '未命名房源'}")
+            m_col1, m_col2, m_col3, m_col4 = st.columns(4)
+            m_col1.metric("月租", rent_str)
+            m_col2.metric("坪數", size_str)
+            m_col3.metric("押金", _display_value(listing.get("deposit")))
+            m_col4.metric("水電", _display_value(listing.get("utilities")))
+
+            info_col1, info_col2 = st.columns(2)
+            with info_col1:
+                st.markdown(
+                    f"- **地點**：{_display_value(listing.get('location'))}\n"
+                    f"- **行政區**：{_display_value(listing.get('district'))}\n"
+                    f"- **近捷運**：{_display_value(listing.get('near_mrt'))}\n"
+                    f"- **近學校**：{_display_value(listing.get('near_school'))}\n"
+                    f"- **聯絡方式**：{_display_value(listing.get('contact'))}"
+                )
+            with info_col2:
+                rooms = []
+                if listing.get("bedrooms") is not None:
+                    rooms.append(f"{listing['bedrooms']} 房")
+                if listing.get("bathrooms") is not None:
+                    rooms.append(f"{listing['bathrooms']} 衛")
+                room_str = " / ".join(rooms) if rooms else "未提及"
+                st.markdown(
+                    f"- **樓層**：{_display_value(listing.get('floor'))}\n"
+                    f"- **建物型態**：{_display_value(listing.get('building_type'))}\n"
+                    f"- **房衛配置**：{room_str}\n"
+                    f"- **性別限制**：{_display_value(listing.get('gender_restriction'))}\n"
+                    f"- **備註**：{_display_value(listing.get('notes'))}"
+                )
+
+            st.markdown("**設備與條件**")
+            eq_cols = st.columns(len(EQUIPMENT_LABELS))
+            for col, (field, label) in zip(eq_cols, EQUIPMENT_LABELS.items()):
+                col.markdown(f"**{label}**：{equipment_display(listing.get(field))}")
+
+    for warning in preview.get("warnings", []):
+        st.warning(warning)
+
+    if preview.get("evidence"):
+        with st.expander("📄 欄位原文依據", expanded=False):
+            for item in preview["evidence"]:
+                field_key = item.get("field", "")
+                field_label = LISTING_FIELD_LABELS.get(field_key, field_key)
+                st.write(f"**{field_label}**：{item.get('source_quote')}")
+
+    with st.expander("🔧 技術與驗證明細（JSON / 原文 / 信心值）", expanded=False):
+        st.caption(f"Extraction Verification：{status}")
+        st.json(listing)
 
 # Read-only schema check on reruns; initialize only when DB/table is absent.
 ensure_db_initialized()
@@ -180,18 +285,35 @@ if page == "home":
 
 elif page == "add":
     st.title("➕ 新增房源")
-    st.markdown("貼上租屋文字或網址，AI 擷取後先由你檢查，確認後才會新增。")
+    st.caption("貼上租屋貼文或廣告文字，AI 擷取並驗證後，經你確認才會新增。")
 
     if "pending_listing_preview" not in st.session_state:
         st.session_state.pending_listing_preview = None
 
-    tab_url, tab_text = st.tabs(["🔗 貼網址", "📝 貼文字"])
+    tab_text, tab_url = st.tabs(["📝 貼文字（推薦）", "🔗 從網址匯入（支援有限）"])
+
+    with tab_text:
+        text_input = st.text_area(
+            "貼上租屋貼文或廣告文字",
+            height=250,
+            placeholder="例如：\n台大附近 雙人套房 月租12000\n三樓/五樓 含水電 有冷氣冰箱洗衣機\n近公館捷運站步行8分 不得養寵物..."
+        )
+        if st.button("🤖 AI 分析", key="btn_text", type="primary") and text_input:
+            st.session_state.pending_listing_preview = None
+            from services.listing_intake import prepare_listing_preview
+
+            with st.spinner("AI 擷取及欄位驗證中..."):
+                try:
+                    st.session_state.pending_listing_preview = prepare_listing_preview(text_input)
+                except Exception as exc:
+                    _log_listing_exception(exc, "extraction_or_verification")
+                    st.error("AI 擷取或驗證失敗，資料尚未寫入。請檢查原文後重試。")
 
     with tab_url:
-        st.markdown("""
-        > ⚠️ **注意**：591 等平台需要登入才能查看完整資訊，可能無法直接爬取。
-        > 若失敗，請改用「貼文字」頁籤。
-        """)
+        st.warning(
+            "⚠️ 注意：591 等需要登入或 JavaScript 動態渲染的平台無法直接爬取。"
+            "若讀取失敗，請改用「📝 貼文字（推薦）」頁籤貼上文字。"
+        )
         url_input = st.text_input("租屋網址", placeholder="https://...")
         if st.button("🔍 讀取並分析", key="btn_url") and url_input:
             st.session_state.pending_listing_preview = None
@@ -218,41 +340,18 @@ elif page == "add":
                         _log_listing_exception(exc, "extraction_or_verification")
                         st.error("AI 擷取或驗證失敗，資料尚未寫入。請稍後重試。")
 
-    with tab_text:
-        text_input = st.text_area(
-            "貼上租屋貼文或廣告文字",
-            height=250,
-            placeholder="例如：\n台大附近 雙人套房 月租12000\n三樓/五樓 含水電 有冷氣冰箱洗衣機\n近公館捷運站步行8分 不得養寵物..."
-        )
-        if st.button("🤖 AI 分析", key="btn_text") and text_input:
-            st.session_state.pending_listing_preview = None
-            from services.listing_intake import prepare_listing_preview
-
-            with st.spinner("AI 擷取及欄位驗證中..."):
-                try:
-                    st.session_state.pending_listing_preview = prepare_listing_preview(text_input)
-                except Exception as exc:
-                    _log_listing_exception(exc, "extraction_or_verification")
-                    st.error("AI 擷取或驗證失敗，資料尚未寫入。請檢查原文後重試。")
-
     preview = st.session_state.pending_listing_preview
     if preview:
-        st.markdown("---")
+        st.divider()
         st.subheader("房源擷取預覽")
-        st.caption(f"Extraction Verification：{preview.get('status', 'needs_review')}")
-        st.json(preview.get("listing", {}))
-        for warning in preview.get("warnings", []):
-            st.warning(warning)
-        if preview.get("evidence"):
-            with st.expander("欄位原文依據"):
-                for item in preview["evidence"]:
-                    st.write(f"{item.get('field')}：{item.get('source_quote')}")
+        _render_listing_preview_card(preview)
 
         save_col, cancel_col = st.columns(2)
         with save_col:
             confirm_save = st.button(
                 "✅ 確認並新增房源",
                 key="btn_confirm_listing",
+                type="primary",
                 disabled=preview.get("status") == "rejected",
             )
         with cancel_col:
@@ -275,7 +374,6 @@ elif page == "compare":
     st.title("📊 房源比較表格")
 
     from utils.db import get_all_listings, delete_listing
-    from utils.listing_schema import EQUIPMENT_LABELS, equipment_display
     import pandas as pd
 
     listings = get_all_listings()
@@ -283,91 +381,119 @@ elif page == "compare":
     if not listings:
         st.info("還沒有任何房源。請先到「新增房源」頁面新增物件。")
     else:
-        # Build display dataframe
+        # Build display dataframe with key decision fields ordered first
         rows = []
         for l in listings:
+            rent_val = l.get("rent")
+            size_val = l.get("size_ping")
             rows.append({
                 "ID": l["id"],
                 "標題": l.get("title") or "—",
-                "月租(元)": l.get("rent"),
-                "坪數": l.get("size_ping"),
+                "月租": f"${int(rent_val):,}" if rent_val is not None else "—",
+                "坪數": f"{size_val:g} 坪" if size_val is not None else "—",
                 "地點": l.get("location") or "—",
                 "行政區": l.get("district") or "—",
+                "捷運": l.get("near_mrt") or "—",
                 "樓層": l.get("floor") or "—",
                 "建物型態": l.get("building_type") or "—",
-                **{label: equipment_display(l.get(field)) for field, label in EQUIPMENT_LABELS.items()},
                 "押金": l.get("deposit") or "—",
-                "捷運": l.get("near_mrt") or "—",
+                **{label: equipment_display(l.get(field)) for field, label in EQUIPMENT_LABELS.items()},
             })
 
         df = pd.DataFrame(rows)
 
         # Filters
-        with st.expander("🔍 篩選條件", expanded=False):
+        with st.expander("🔍 篩選條件", expanded=True):
+            max_rent = st.number_input("最高月租（0 表示不限）", min_value=0, value=0, step=1000)
+
             f_col1, f_col2, f_col3 = st.columns(3)
             with f_col1:
-                max_rent = st.number_input("最高月租 (0=不限)", min_value=0, value=0, step=1000)
+                need_ac = st.checkbox("有冷氣")
+                need_washer = st.checkbox("有洗衣機")
             with f_col2:
-                need_ac = st.checkbox("需要冷氣")
-                need_pet = st.checkbox("可養寵物")
+                need_fridge = st.checkbox("有冰箱")
+                need_internet = st.checkbox("有網路")
             with f_col3:
-                need_washer = st.checkbox("需要洗衣機")
-                need_internet = st.checkbox("需要網路")
+                need_parking = st.checkbox("有停車位")
+                need_pet = st.checkbox("可養寵物")
 
             filtered = listings
             if max_rent > 0:
                 filtered = [l for l in filtered if l.get("rent") and l["rent"] <= max_rent]
-            if need_ac:
-                filtered = [l for l in filtered if l.get("has_ac")]
-            if need_pet:
-                filtered = [l for l in filtered if l.get("pet_friendly")]
-            if need_washer:
-                filtered = [l for l in filtered if l.get("has_washing_machine")]
-            if need_internet:
-                filtered = [l for l in filtered if l.get("has_internet")]
+            for checked, field in (
+                (need_ac, "has_ac"),
+                (need_washer, "has_washing_machine"),
+                (need_fridge, "has_fridge"),
+                (need_internet, "has_internet"),
+                (need_parking, "has_parking"),
+                (need_pet, "pet_friendly"),
+            ):
+                if checked:
+                    filtered = [l for l in filtered if l.get(field)]
 
             st.caption(f"符合條件：{len(filtered)} / {len(listings)} 筆")
             display_ids = {l["id"] for l in filtered}
             df = df[df["ID"].isin(display_ids)]
 
-        st.dataframe(df, use_container_width=True, hide_index=True)
+        if df.empty:
+            st.info("沒有符合目前篩選條件的房源，請放寬條件後再試。")
+        else:
+            column_config = {
+                "ID": st.column_config.NumberColumn("ID", width=55),
+                "標題": st.column_config.TextColumn("標題", width=220),
+                "月租": st.column_config.TextColumn("月租", width=95),
+                "坪數": st.column_config.TextColumn("坪數", width=80),
+                "地點": st.column_config.TextColumn("地點", width=165),
+                "行政區": st.column_config.TextColumn("行政區", width=90),
+                "捷運": st.column_config.TextColumn("捷運", width=120),
+                "樓層": st.column_config.TextColumn("樓層", width=65),
+                "建物型態": st.column_config.TextColumn("建物型態", width=90),
+                "押金": st.column_config.TextColumn("押金", width=90),
+                **{label: st.column_config.TextColumn(label, width=68) for label in EQUIPMENT_LABELS.values()},
+            }
+            st.dataframe(
+                df,
+                use_container_width=True,
+                hide_index=True,
+                column_config=column_config,
+            )
 
         # Delete listing with a persistent two-step confirmation.
-        st.markdown("---")
-        st.markdown("### Delete listing")
+        st.divider()
+        st.subheader("刪除房源")
         if "pending_delete_id" not in st.session_state:
             st.session_state.pending_delete_id = None
 
         del_id = st.number_input(
-            "Enter listing ID",
+            "輸入欲刪除的房源 ID",
             min_value=1,
             step=1,
             disabled=st.session_state.pending_delete_id is not None,
         )
-        if st.button("Delete", key="btn_delete"):
+        if st.button("刪除房源", key="btn_delete"):
             selected_id = int(del_id)
             if any(int(listing["id"]) == selected_id for listing in listings):
                 st.session_state.pending_delete_id = selected_id
             else:
-                st.warning(f"Listing ID {selected_id} was not found.")
+                st.warning(f"找不到房源 ID {selected_id}。")
 
         pending_delete_id = st.session_state.pending_delete_id
         if pending_delete_id is not None:
-            st.warning(f"Delete listing ID {pending_delete_id}? Confirm below.")
+            st.warning(f"確定要刪除房源 ID {pending_delete_id} 嗎？此操作無法復原，請於下方確認。")
             confirm_col, cancel_col = st.columns(2)
             with confirm_col:
-                confirm_delete = st.button("Confirm delete", key="btn_confirm_delete")
+                confirm_delete = st.button("確認刪除", key="btn_confirm_delete", type="primary")
             with cancel_col:
-                cancel_delete = st.button("Cancel delete", key="btn_cancel_delete")
+                cancel_delete = st.button("取消刪除", key="btn_cancel_delete")
 
             if confirm_delete:
                 delete_listing(pending_delete_id)
                 st.session_state.pending_delete_id = None
-                st.success(f"Deleted listing ID {pending_delete_id}.")
+                st.success(f"已刪除房源 ID {pending_delete_id}。")
                 st.rerun()
             elif cancel_delete:
                 st.session_state.pending_delete_id = None
-                st.info("Deletion cancelled; the listing is unchanged.")
+                st.info("已取消刪除，房源資料維持不變。")
                 st.rerun()
 
 elif page == "chat":
