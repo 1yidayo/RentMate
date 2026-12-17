@@ -55,7 +55,8 @@ def _evidence_summaries(evidence):
             summary = f"房源 {len(result['listings'])} 筆（總數 {result.get('total', '?')}）"
         elif isinstance(result.get("results"), list):
             docs = result["results"]
-            summary = "知識文件：" + ", ".join(doc.get("title", doc.get("document_id", "")) for doc in docs)
+            references = [doc.get("title") or doc.get("document_id") for doc in docs if doc.get("title") or doc.get("document_id")]
+            summary = "知識文件：" + "、".join(references)
         elif result.get("listing"):
             listing = result["listing"]
             summary = f"房源 ID {listing.get('id', result.get('requested_id', ''))}"
@@ -64,44 +65,80 @@ def _evidence_summaries(evidence):
             summary = f"知識文件：{doc.get('title', doc.get('document_id', ''))}"
         else:
             summary = item.get("tool", "MCP 結果")
-        summaries.append({"server": item.get("server"), "tool": item.get("tool"), "summary": summary})
+        summaries.append({
+            "server": item.get("server"),
+            "tool": item.get("tool"),
+            "summary": summary,
+        })
     return summaries
 
 
 def _render_verified_result(result):
     status = result.get("status", "needs_review")
+    if status == "verified":
+        st.success("回答已通過資料驗證")
+    else:
+        st.info("部分內容仍需要進一步確認；這不代表回答完全錯誤。")
+
+    warnings = [warning for warning in result.get("warnings", []) if warning]
+    if warnings:
+        with st.container(border=True):
+            st.markdown("**需要留意**")
+            for warning in warnings:
+                st.caption(warning)
+
+    evidence = result.get("evidence", [])
+    knowledge_sources = []
+    for item in evidence:
+        summary = str(item.get("summary") or "")
+        if summary.startswith("知識文件："):
+            names = summary[len("知識文件："):].replace("、", ",").split(",")
+            knowledge_sources.extend(name.strip() for name in names if name.strip())
+        elif item.get("server") in {"rental_knowledge", "rentmate-knowledge"}:
+            name = summary.replace("知識文件：", "").strip()
+            if name:
+                knowledge_sources.append(name)
+    knowledge_sources = list(dict.fromkeys(knowledge_sources))
+    if knowledge_sources:
+        with st.expander("引用來源", expanded=False):
+            for name in knowledge_sources:
+                st.markdown(f"- {name}")
+
+    technical_items = []
     provider = result.get("provider")
     if provider:
         route = "fallback" if result.get("fallback_used") else "primary"
-        st.caption(f"Provider: {provider} ({route})")
+        technical_items.append(f"Provider：{provider}（{route}）")
     usage = result.get("usage")
-    if isinstance(usage, dict):
-        st.caption(
-            f"Tokens: input {usage.get('input_tokens', 0)} / "
+    if isinstance(usage, dict) and any(usage.get(key) is not None for key in ("input_tokens", "output_tokens", "total_tokens")):
+        technical_items.append(
+            f"Tokens：input {usage.get('input_tokens', 0)} / "
             f"output {usage.get('output_tokens', 0)} / total {usage.get('total_tokens', 0)}"
         )
     if result.get("duration_seconds") is not None:
-        st.caption(f"Duration: {result['duration_seconds']} sec")
+        technical_items.append(f"Duration：{result['duration_seconds']} sec")
     if result.get("estimated_cost_usd") is not None:
-        st.caption(f"Estimated API cost: US${result['estimated_cost_usd']:.8f}")
-    st.caption(f"Verified Result：{status}")
-    for warning in result.get("warnings", []):
-        st.warning(warning)
-    evidence = result.get("evidence", [])
-    if evidence:
-        with st.expander("查詢依據"):
-            for item in evidence:
-                st.write(f"{item.get('server')} · {item.get('tool')}：{item.get('summary')}")
+        technical_items.append(f"Estimated API cost：US${result['estimated_cost_usd']:.8f}")
+    technical_items.append(f"Verification：{status}")
+
     calls = result.get("tool_calls", [])
-    if calls:
-        with st.expander("MCP Tool 呼叫紀錄"):
-            for call in calls:
-                st.markdown(
-                    f"**{call.get('server')} · {call.get('tool')}** — {call.get('status')}"
-                )
-                st.json(call.get("arguments", {}))
-                if call.get("result_summary"):
-                    st.caption(call["result_summary"])
+    if technical_items or evidence or calls:
+        with st.expander("技術與執行資訊", expanded=False):
+            for item in technical_items:
+                st.caption(item)
+            if evidence:
+                st.markdown("**查詢依據**")
+                for item in evidence:
+                    st.write(f"{item.get('server')} · {item.get('tool')}：{item.get('summary')}")
+            if calls:
+                st.markdown("**MCP Tool Calls**")
+                for call in calls:
+                    st.markdown(f"**{call.get('server')} · {call.get('tool')}** — {call.get('status')}")
+                    arguments = call.get("arguments")
+                    if arguments is not None:
+                        st.json(arguments)
+                    if call.get("result_summary"):
+                        st.caption(call["result_summary"])
 
 # Must be first Streamlit call
 st.set_page_config(
@@ -221,67 +258,128 @@ def _render_listing_preview_card(preview: dict) -> None:
 # Read-only schema check on reruns; initialize only when DB/table is absent.
 ensure_db_initialized()
 
+st.markdown(
+    """
+    <style>
+    [data-testid="stMetric"] {
+        border: 1px solid #dce5e3;
+        border-radius: 10px;
+        padding: 14px 16px;
+        background: #fbfcfc;
+    }
+    [data-testid="stMetricLabel"] {
+        color: #52605d;
+    }
+    [data-testid="stMetricValue"] {
+        color: #1f5f5a;
+    }
+    button[kind="primary"],
+    [data-testid="stBaseButton-primary"] {
+        background-color: #2f7f78;
+        border-color: #2f7f78;
+    }
+    button[kind="primary"]:hover,
+    [data-testid="stBaseButton-primary"]:hover {
+        background-color: #276a65;
+        border-color: #276a65;
+    }
+    [data-testid="stBaseButton-secondary"] {
+        background-color: #ffffff;
+        border-color: #d1d9d7;
+        color: #374151;
+    }
+    [data-testid="stBaseButton-secondary"]:hover {
+        background-color: #f5f7f7;
+        border-color: #9ca9a6;
+        color: #1f2937;
+    }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
+
 # ── Sidebar Navigation ──────────────────────────────────────────────────────
-st.sidebar.title("🏠 RentMate")
-st.sidebar.caption("AI 租屋資訊整合與比較助理")
+st.sidebar.title("RentMate")
+st.sidebar.caption("個人租屋比較工具")
 st.sidebar.markdown("---")
 
 pages = {
-    "🏠 首頁": "home",
-    "➕ 新增房源": "add",
-    "📊 比較表格": "compare",
-    "💬 AI 問答": "chat",
+    "首頁": "home",
+    "新增房源": "add",
+    "比較表格": "compare",
+    "AI 問答": "chat",
 }
 
 if "page" not in st.session_state:
     st.session_state.page = "home"
 
 for label, key in pages.items():
-    if st.sidebar.button(label, use_container_width=True, key=f"nav_{key}"):
+    if st.sidebar.button(
+        label,
+        use_container_width=True,
+        key=f"nav_{key}",
+        type="primary" if st.session_state.page == key else "secondary",
+    ):
         st.session_state.page = key
-
-st.sidebar.markdown("---")
-st.sidebar.markdown(
-    "**使用流程**\n\n"
-    "1. 新增房源（貼網址或文字）\n"
-    "2. 查看比較表格\n"
-    "3. 用 AI 問答分析\n"
-)
 
 # ── Page Routing ────────────────────────────────────────────────────────────
 page = st.session_state.page
 
 if page == "home":
-    st.title("🏠 RentMate")
-    st.subheader("AI 驅動的租屋資訊整合與比較助理")
-    st.markdown("""
-    ### 你的問題
-    你是否曾花大量時間在各平台找房，卻要手動建表格比較？
-
-    **RentMate** 讓你只需貼上租屋貼文或網址，AI 自動擷取房屋條件，建立個人化比較表格。
-
-    ---
-    ### 如何使用
-    | 步驟 | 說明 |
-    |------|------|
-    | 1️⃣ 新增房源 | 貼上 591、Dcard、Facebook 的租屋文字或網址 |
-    | 2️⃣ AI 擷取 | 系統自動分析並整理：租金、坪數、設備、地點... |
-    | 3️⃣ 比較表格 | 一眼看清所有物件的條件差異 |
-    | 4️⃣ AI 問答 | 直接問「哪間最適合我？」、「有哪些可以養寵物？」 |
-
-    ---
-    """)
-
-    # Quick stats
     from utils.db import get_all_listings
+
+    st.title("讓租屋資訊比較得更快")
+    st.write("整理房源、比較條件，找到適合自己的租屋選擇。")
+
+    if st.button("＋ 新增房源", key="home_add_primary", type="primary"):
+        st.session_state.page = "add"
+        st.rerun()
+
+    st.write("")
+
     listings = get_all_listings()
-    col1, col2, col3 = st.columns(3)
-    col1.metric("已收錄物件", f"{len(listings)} 筆")
-    if listings:
-        rents = [l["rent"] for l in listings if l.get("rent")]
-        if rents:
-            col2.metric("平均月租", f"${sum(rents)//len(rents):,}")
-            col3.metric("最低月租", f"${min(rents):,}")
+    valid_rents = []
+    for listing in listings:
+        rent = listing.get("rent")
+        if isinstance(rent, (int, float)) and not isinstance(rent, bool) and rent > 0:
+            valid_rents.append(rent)
+
+    stat_col1, stat_col2, stat_col3 = st.columns(3)
+    stat_col1.metric("已收錄房源", f"{len(listings)} 筆")
+    if valid_rents:
+        stat_col2.metric("平均月租", f"${round(sum(valid_rents) / len(valid_rents)):,.0f}")
+        stat_col3.metric("最低月租", f"${min(valid_rents):,.0f}")
+    else:
+        stat_col2.metric("平均月租", "—")
+        stat_col3.metric("最低月租", "—")
+
+    st.write("")
+    st.subheader("快速操作")
+    quick_col1, quick_col2, quick_col3 = st.columns(3)
+
+    with quick_col1:
+        with st.container(border=True):
+            st.markdown("**新增房源**")
+            st.write("AI 擷取租屋資訊")
+            if st.button("前往新增房源", key="home_quick_add", use_container_width=True):
+                st.session_state.page = "add"
+                st.rerun()
+
+    with quick_col2:
+        with st.container(border=True):
+            st.markdown("**比較房源**")
+            st.write("查看租金與設備")
+            if st.button("前往比較房源", key="home_quick_compare", use_container_width=True):
+                st.session_state.page = "compare"
+                st.rerun()
+
+    with quick_col3:
+        with st.container(border=True):
+            st.markdown("**AI 問答**")
+            st.write("詢問租屋問題")
+            if st.button("前往 AI 問答", key="home_quick_chat", use_container_width=True):
+                st.session_state.page = "chat"
+                st.rerun()
 
 elif page == "add":
     st.title("➕ 新增房源")
@@ -479,7 +577,7 @@ elif page == "compare":
 
         pending_delete_id = st.session_state.pending_delete_id
         if pending_delete_id is not None:
-            st.warning(f"確定要刪除房源 ID {pending_delete_id} 嗎？此操作無法復原，請於下方確認。")
+            st.error(f"危險操作：確定要刪除房源 ID {pending_delete_id} 嗎？此操作無法復原，請於下方確認。")
             confirm_col, cancel_col = st.columns(2)
             with confirm_col:
                 confirm_delete = st.button("確認刪除", key="btn_confirm_delete", type="primary")
@@ -497,8 +595,24 @@ elif page == "compare":
                 st.rerun()
 
 elif page == "chat":
-    st.title("💬 AI 問答分析")
-    st.markdown("直接詢問房源或租屋知識；回答會標示驗證狀態及 MCP 查詢依據。")
+    st.title("AI 租屋助理")
+    st.write("詢問房源條件、比較租屋選擇，或了解租屋相關知識。")
+
+    st.markdown(
+        """
+        <style>
+        [data-testid="stChatMessage"] {
+            border: 1px solid #e3e9e7;
+            border-radius: 12px;
+            margin-bottom: 8px;
+        }
+        [data-testid="stChatInput"] textarea {
+            border-radius: 10px;
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
 
     from google import genai
     from openai import OpenAI
@@ -508,20 +622,37 @@ elif page == "chat":
     if "chat_history" not in st.session_state:
         st.session_state.chat_history = []
 
+    if not st.session_state.chat_history:
+        st.markdown("<br>", unsafe_allow_html=True)
+        st.subheader("有什麼租屋問題想了解？")
+        suggestion_col1, suggestion_col2, suggestion_col3 = st.columns(3)
+        suggestions = [
+            ("哪間房源的租金最低？", "chat_suggestion_rent"),
+            ("有哪些房源有洗衣機？", "chat_suggestion_washer"),
+            ("租屋簽約時有哪些注意事項？", "chat_suggestion_signing"),
+        ]
+        for col, (suggestion, key) in zip((suggestion_col1, suggestion_col2, suggestion_col3), suggestions):
+            with col:
+                if st.button(suggestion, key=key, use_container_width=True):
+                    st.session_state.pending_chat_question = suggestion
+                    st.rerun()
+
     for msg in st.session_state.chat_history:
         with st.chat_message(msg["role"]):
             st.markdown(msg["content"])
             if msg["role"] == "assistant" and msg.get("verified_result"):
                 _render_verified_result(msg["verified_result"])
 
-    question = st.chat_input("例如：哪間最便宜？簽約要注意什麼？有哪些房源有冷氣？")
+    prompt = st.chat_input("例如：哪間房源租金最低？或有哪些房源有洗衣機？")
+    pending_question = st.session_state.pop("pending_chat_question", None)
+    question = pending_question or prompt
     if question:
         st.session_state.chat_history.append({"role": "user", "content": question})
         with st.chat_message("user"):
             st.markdown(question)
 
         with st.chat_message("assistant"):
-            with st.spinner("OpenAI 正在選擇 MCP 工具並整理結果..."):
+            with st.spinner("正在整理房源資料與分析問題…"):
                 try:
                     openai_client = OpenAI(max_retries=0, timeout=30.0)
                     try:
@@ -555,11 +686,11 @@ elif page == "chat":
                         "verified_result": display_result,
                     })
                 except Exception:
-                    err_msg = "❌ 問答服務目前無法完成，請稍後再試。"
+                    err_msg = "問答服務目前無法完成，請稍後再試。"
                     st.error(err_msg)
                     failure_result = {
                         "status": "needs_review",
-                        "warnings": ["Gemini 或 MCP 問答流程未能完成；未取得可驗證的回答。"],
+                        "warnings": ["AI 或 MCP 問答流程未能完成；未取得可驗證的回答。"],
                         "tool_calls": [],
                         "evidence": [],
                     }
@@ -570,6 +701,7 @@ elif page == "chat":
                         "verified_result": failure_result,
                     })
 
-    if st.button("🗑️ 清除對話紀錄"):
-        st.session_state.chat_history = []
-        st.rerun()
+    if st.session_state.chat_history:
+        if st.button("清除對話紀錄"):
+            st.session_state.chat_history = []
+            st.rerun()
