@@ -36,14 +36,32 @@ async def call_mcp_tool_with_listing_pages(
     """
     first_args = dict(arguments)
     cache_key = "rental_data.list_listings"
-    if tool_name == "list_listings" and listing_cache and cache_key in listing_cache:
+    if tool_name == "list_listings" and _valid_int(first_args.get("offset")) and first_args["offset"] > 0:
+        first_args["offset"] = 0
+
+    filter_keys = {
+        "district", "rent_min", "rent_max", "has_ac", "has_washing_machine",
+        "has_fridge", "has_internet", "has_parking", "pet_friendly", "sort_by",
+        "sort_order",
+    }
+    has_listing_filters = any(
+        key in first_args and first_args[key] not in (None, "asc")
+        for key in filter_keys
+    )
+
+    if (
+        tool_name == "list_listings"
+        and not has_listing_filters
+        and listing_cache
+        and cache_key in listing_cache
+    ):
         cached_result = listing_cache[cache_key]
-        reuse_result = {
+        reuse_result = dict(cached_result)
+        reuse_result.update({
             "reused_cached_listings": True,
-            "total": cached_result["total"],
             "complete": True,
             "message": "The complete listing set was returned in an earlier list_listings result; reuse that result.",
-        }
+        })
         return reuse_result, [{
             "arguments": first_args,
             "status": "cached",
@@ -52,11 +70,6 @@ async def call_mcp_tool_with_listing_pages(
                 "listing(s); no new MCP read"
             ),
         }], []
-
-    if tool_name == "list_listings" and _valid_int(first_args.get("offset")) and first_args["offset"] > 0:
-        # Rental questions need a complete corpus for filtering/counts. Normalize
-        # an initial request for a later page back to page zero before auto-paging.
-        first_args["offset"] = 0
 
     first_result = await client.call_tool(tool_name, first_args)
     call_records: list[dict[str, Any]] = [{
@@ -150,6 +163,6 @@ async def call_mcp_tool_with_listing_pages(
             f"Rental Data result is incomplete: loaded {len(all_rows)} of {total} listings "
             f"(automatic cap {MAX_AUTO_LISTINGS})."
         )
-    elif listing_cache is not None:
+    elif listing_cache is not None and not has_listing_filters:
         listing_cache[cache_key] = aggregate
     return aggregate, call_records, list(dict.fromkeys(warnings))

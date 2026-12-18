@@ -82,6 +82,7 @@ class ListListingsResult(TypedDict):
     total: int
     limit: int
     offset: int
+    complete: bool
 
 
 class GetListingResult(TypedDict):
@@ -172,22 +173,87 @@ def _listing_json_schema() -> dict[str, Any]:
 
 
 @server.tool(
-    description="Read a page of rental listings. Contact details and raw source text are excluded.",
+    description=(
+        "Read rental listings with optional district, rent, equipment filters and rent sorting. "
+        "Contact details and raw source text are excluded."
+    ),
     structured_output=True,
 )
-def list_listings(limit: int = DEFAULT_LIMIT, offset: int = 0) -> ListListingsResult:
+def list_listings(
+    limit: int = DEFAULT_LIMIT,
+    offset: int = 0,
+    district: str | None = None,
+    rent_min: int | None = None,
+    rent_max: int | None = None,
+    has_ac: bool | None = None,
+    has_washing_machine: bool | None = None,
+    has_fridge: bool | None = None,
+    has_internet: bool | None = None,
+    has_parking: bool | None = None,
+    pet_friendly: bool | None = None,
+    sort_by: str | None = None,
+    sort_order: str = "asc",
+) -> ListListingsResult:
     if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= MAX_LIMIT:
         raise ValueError(f"limit must be an integer from 1 to {MAX_LIMIT}")
     if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
         raise ValueError("offset must be a non-negative integer")
+    if rent_min is not None and (isinstance(rent_min, bool) or not isinstance(rent_min, int) or rent_min < 0):
+        raise ValueError("rent_min must be a non-negative integer or null")
+    if rent_max is not None and (isinstance(rent_max, bool) or not isinstance(rent_max, int) or rent_max < 0):
+        raise ValueError("rent_max must be a non-negative integer or null")
+    if rent_min is not None and rent_max is not None and rent_min > rent_max:
+        raise ValueError("rent_min cannot exceed rent_max")
+    if district is not None and (not isinstance(district, str) or not district.strip()):
+        raise ValueError("district must be a non-empty string or null")
+    if sort_by not in (None, "rent"):
+        raise ValueError("sort_by must be 'rent' or null")
+    if sort_order not in ("asc", "desc"):
+        raise ValueError("sort_order must be 'asc' or 'desc'")
 
     _ensure_database_exists()
-    rows = db.get_all_listings()
+    rows = [_public_listing(row) for row in db.get_all_listings()]
+    filters = {
+        "has_ac": has_ac,
+        "has_washing_machine": has_washing_machine,
+        "has_fridge": has_fridge,
+        "has_internet": has_internet,
+        "has_parking": has_parking,
+        "pet_friendly": pet_friendly,
+    }
+    filtered: list[PublicListing] = []
+    district_value = district.strip() if isinstance(district, str) else None
+    for row in rows:
+        if district_value and district_value not in " ".join(
+            str(row.get(field) or "") for field in ("district", "location", "title")
+        ):
+            continue
+        rent = row.get("rent")
+        if rent_min is not None and (not isinstance(rent, int) or isinstance(rent, bool) or rent < rent_min):
+            continue
+        if rent_max is not None and (not isinstance(rent, int) or isinstance(rent, bool) or rent > rent_max):
+            continue
+        if any(expected is not None and row.get(field) is not expected for field, expected in filters.items()):
+            continue
+        filtered.append(row)
+
+    if sort_by == "rent":
+        with_rent = [
+            row for row in filtered
+            if isinstance(row.get("rent"), int) and not isinstance(row.get("rent"), bool)
+        ]
+        without_rent = [row for row in filtered if row not in with_rent]
+        with_rent.sort(key=lambda row: row["rent"], reverse=sort_order == "desc")
+        filtered = with_rent + without_rent
+
+    total = len(filtered)
+    page = filtered[offset : offset + limit]
     return {
-        "listings": [_public_listing(row) for row in rows[offset : offset + limit]],
-        "total": len(rows),
+        "listings": page,
+        "total": total,
         "limit": limit,
         "offset": offset,
+        "complete": offset + len(page) >= total,
     }
 
 
