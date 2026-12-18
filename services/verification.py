@@ -392,12 +392,25 @@ def annotate_listing_summary_citations(answer: str, evidence: object) -> str:
 
 def _sentence_chunks(answer: str) -> list[str]:
     """Split claims while keeping citations attached to preceding punctuation."""
-    pieces = re.split(
-        r"(?<=[。！!？?])(?!(?:\s*)(?:【(?:listing|doc|query):|\[(?:listing|doc|query):))|\n+",
-        answer,
-        flags=re.IGNORECASE,
+    lines = [line.strip() for line in answer.splitlines()]
+    chunks: list[str] = []
+    citation_only = re.compile(
+        r"^\s*(?:(?:【(?:listing|doc|query):[A-Za-z0-9._-]+】|\[(?:listing|doc|query):[A-Za-z0-9._-]+\])\s*)+$",
+        re.IGNORECASE,
     )
-    return [piece.strip() for piece in pieces if piece.strip()]
+    for line in lines:
+        if not line:
+            continue
+        if citation_only.fullmatch(line) and chunks:
+            chunks[-1] = f"{chunks[-1]}{line}"
+            continue
+        split_lines = re.split(
+            r"(?<=[。！!？?])(?!(?:\s*)(?:【(?:listing|doc|query):|\[(?:listing|doc|query):))",
+            line,
+            flags=re.IGNORECASE,
+        )
+        chunks.extend(piece.strip() for piece in split_lines if piece.strip())
+    return chunks
 
 
 def _equipment_claim_state(claim: str, terms: tuple[str, ...]) -> bool | None:
@@ -483,6 +496,11 @@ def _is_structural_label(text: str) -> bool:
     heading = re.match(r"^#{1,6}\s+(.+?)\s*#*\s*$", value)
     bullet = re.match(r"^\s*[-*+]\s+(.+)$", value)
     label = heading.group(1).strip() if heading else bullet.group(1).strip() if bullet else value
+    if re.fullmatch(
+        r".{0,24}(?:租金|月租)(?:最低|最高).{0,12}(?:間|筆|名)?[：:]",
+        label,
+    ):
+        return True
     if not (heading or bullet or re.fullmatch(r"[^：:]{1,32}[：:]", label)):
         return False
     label = re.sub(r"[*_`~]", "", label).strip(" ：:")
@@ -603,8 +621,9 @@ class AnswerVerificationAgent:
             if not referenced_payloads:
                 continue
 
+            number_claim_text = re.sub(r"^\s*\d+\s*[.、)\]]\s*", "", claim_text)
             claim_numbers = {
-                _normalize_number(number) for number in _NUMBER_RE.findall(claim_text)
+                _normalize_number(number) for number in _NUMBER_RE.findall(number_claim_text)
             }
             count_summary = _LISTING_COUNT_SUMMARY_RE.search(claim_text)
             display_summary = _DISPLAY_SUMMARY_RE.search(claim_text)

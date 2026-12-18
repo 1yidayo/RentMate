@@ -205,6 +205,48 @@ def main() -> None:
     assert missing_doc_reference["status"] == "needs_review", missing_doc_reference
     print("PASS D4: Markdown headings/display metadata accepted; wrong rent and uncited knowledge remain rejected")
 
+    knowledge_evidence = [
+        {
+            "document_id": "viewing-checklist-zh-tw",
+            "title": "看房檢查清單",
+            "content": "看房時應檢查房屋設備及水電網路。",
+        },
+    ]
+    same_line = AnswerVerificationAgent().verify(
+        "看房時應檢查房屋設備及水電網路。【doc:viewing-checklist-zh-tw】",
+        knowledge_evidence,
+    )
+    assert same_line["status"] == "verified", same_line
+
+    next_line = AnswerVerificationAgent().verify(
+        "看房時應檢查房屋設備及水電網路。\n【doc:viewing-checklist-zh-tw】",
+        knowledge_evidence,
+    )
+    assert next_line["status"] == "verified", next_line
+
+    missing_citation = AnswerVerificationAgent().verify(
+        "看房時應檢查房屋設備及水電網路。",
+        knowledge_evidence,
+    )
+    assert missing_citation["status"] == "needs_review", missing_citation
+    assert any("Uncited factual statement" in warning for warning in missing_citation["warnings"])
+    print("PASS knowledge citation layouts: same line and next line verified; missing citation rejected")
+
+    ranking_title = AnswerVerificationAgent().verify(
+        "目前收錄房源中租金最低的三間：",
+        knowledge_evidence,
+    )
+    assert ranking_title["status"] == "verified", ranking_title
+    assert not any("Uncited factual statement" in warning for warning in ranking_title["warnings"])
+
+    uncited_rental_fact = AnswerVerificationAgent().verify(
+        "新莊區房源月租 12,001 元。",
+        d4_evidence,
+    )
+    assert uncited_rental_fact["status"] == "needs_review", uncited_rental_fact
+    assert any("Uncited factual statement" in warning for warning in uncited_rental_fact["warnings"])
+    print("PASS rent ranking title accepted structurally; uncited rental fact remains rejected")
+
     # D5: a full, explicitly complete listing query backs only a scoped denial
     # that the Rental Data tool omits owner/contact fields.
     contact_free_rows = [listing(index, 9000 + index, None) for index in range(1, 83)]
